@@ -16,24 +16,21 @@ export function normalizeQuality(value) {
   return Object.hasOwn(QUALITY_MODES, value) ? value : DEFAULT_QUALITY;
 }
 
-// The city-kit finish (shared/city-kit/catalog.js KIT_FINISHES) for the live Commons and
-// Heights (#742). Opt-in and read once per page load, so a change takes a reload:
-// `?finish=pink-jet-age` for this load (`?finish=classic` overrides a stored choice), or
-// localStorage['river-oaks-finish'] to keep it. Without either it is classic. The lazily
-// loaded scene builders validate the name (catalog.js knownFinish), so an unknown one
-// renders classic; this reader keeps the catalog out of the main bundle.
-export const DEFAULT_FINISH = 'classic';
-const finishStorageKey = 'river-oaks-finish';
+// The city-kit finish (shared/city-kit/catalog.js KIT_FINISHES) for the live world. Pink
+// Jet-Age is the look and Classic is retired (#913). A saved `river-oaks-finish` choice is no
+// longer read, so no visitor stays on Classic; the key is left in the browser, untouched.
+// `?finish=` still names a finish for one page load, as a harness parameter only: the hosted
+// depth and Five Rooms journeys pin Classic baselines, and it goes when they are re-pinned.
+// The lazily loaded scene builders validate names (catalog.js knownFinish), so an
+// unknown well-formed name still renders classic; keep the catalog out of this bundle.
+export const DEFAULT_FINISH = 'pink-jet-age';
 const finishName = value => typeof value === 'string' && /^[a-z][a-z0-9-]{0,31}$/.test(value) ? value : DEFAULT_FINISH;
-export function readFinishPreference({ search, storage: given } = {}) {
+export function readFinishPreference({ search } = {}) {
   try {
     const query = new URLSearchParams(search ?? globalThis.location?.search ?? '').get('finish');
     if (query !== null) return finishName(query);
-  } catch { /* An unreadable address keeps the stored or default finish. */ }
-  try {
-    const storage = given === undefined ? globalThis.localStorage : given;
-    return finishName(storage?.getItem(finishStorageKey));
-  } catch { return DEFAULT_FINISH; }
+  } catch { /* An unreadable address keeps the default finish. */ }
+  return DEFAULT_FINISH;
 }
 
 // A 60 Hz display delivers 16.7 ms frames. A window median at or above 26 ms

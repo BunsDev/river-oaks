@@ -575,6 +575,12 @@ export function createSharedWorld(worldData, { now = Date.now, maxPlayers = 32, 
     if (player.name!==name) {player.name=name;revision++;}
     return publicPlayer(player);
   }
+  // The transport's reconnect grace (app.js departures, redis-room leftAt): connected or not.
+  // Kept out of checkpoints; each transport says it again (redis-room before every step).
+  const awayPlayers=new Set();
+  function away(userId,isAway) {
+    if(isAway&&players.has(userId))awayPlayers.add(userId);else awayPlayers.delete(userId);
+  }
   function join(identity) {
     if (!identity || !textId(identity.userId) || typeof identity.name !== 'string') return reject('invalid_identity');
     if (players.has(identity.userId)) return reject('already_joined');
@@ -597,6 +603,7 @@ export function createSharedWorld(worldData, { now = Date.now, maxPlayers = 32, 
   }
   function leave(userId) {
     const leaving=players.get(userId);
+    awayPlayers.delete(userId);
     if (!leaving) return false;
     offices.leave(userId);
     releaseBike(leaving);
@@ -807,6 +814,17 @@ export function createSharedWorld(worldData, { now = Date.now, maxPlayers = 32, 
   }
   const releasePassenger=(pilot,time,right=0)=>{const passenger=pilot.passengerId&&players.get(pilot.passengerId);if(passenger)setDownPassenger(passenger,time,right);else if(pilot.passengerId){delete pilot.passengerId;revision++;}};
   // Every tick and snapshot: the seat follows the pilot; a lost craft or entitlement ends the ride.
+  // A pilot whose connection dropped (the transport's reconnect grace: away) cannot fly, so
+  // once any maneuver has ended the craft comes straight down at AWAY_DESCENT, holding where
+  // the sky below is blocked or the ground is not open, and lands. A passenger rides down in
+  // the seat. A page that reconnects resumes the craft wherever the town then holds it.
+  const AWAY_DESCENT=2;
+  function descendAway(player,duration) {
+    if(!awayPlayers.has(player.id)||player.maneuver||!VEHICLES[player.vehicle]?.flies||!(player.altitude>0))return;
+    const [east,north]=player.position,next=Math.max(0,player.altitude-AWAY_DESCENT*duration);
+    if(next>.1?!environment.canFly(east,environment.groundAt(east,-north)+next,-north):!environment.isFree(east,-north))return;
+    player.altitude=next>.1?next:0;revision++;
+  }
   function settleSeat(player,time) {
     if(player.ribbonwingInvite&&(player.ribbonwingInvite.until<=time||player.vehicle!=='hover'||player.altitude>.1||player.passengerId)){delete player.ribbonwingInvite;revision++;}
     if(player.passengerId&&(player.vehicle!=='hover'||!isJevicaOwner(player.id)))releasePassenger(player,time,player.altitude>.1?0:2.6);
@@ -1043,6 +1061,10 @@ export function createSharedWorld(worldData, { now = Date.now, maxPlayers = 32, 
       return reject('private_home','This home is private. Jevica can invite you inside.');
     if (store && mode==='leave' && environment.roomAt(player.position[0],-player.position[1])?.storeId!==store.id) return reject('not_in_store');
     if (time-ledger.travelAt < TRAVEL_COOLDOWN_MS) return reject('travel_cooldown');
+    // #785 (#599 fair chase): a travel is a step out of the world, not a run. While an officer is on the
+    // player (pursuing in sight, grabbing or arresting) the chase is settled on foot, by evading, or by
+    // surrender; once the officers have lost them, or stood down, travel opens again.
+    if (police.pursuing(player.id)) return reject('pursued','An officer is on you. Lose them on foot, or surrender.');
     let destination = null;
     if (peer) {
       // Meeting another player never bypasses a private door. Stand beside an
@@ -1489,6 +1511,7 @@ export function createSharedWorld(worldData, { now = Date.now, maxPlayers = 32, 
     clearExpiredLedgers(time);
     // Maneuvers end on the tick too, so a pilot who stops sending (focus lost, tab asleep) still lands level.
     for(const player of players.values())settleManeuver(player,time);
+    for(const player of players.values())descendAway(player,duration);
     for(const player of players.values())settleSeat(player,time);
     tableGames.prune();cafeGames.prune();dartsGames.prune();axeGames.prune();lanternWalk.prune(time);screenings.prune(time);campus.prune(time);
     for (const [id,hold] of focus) if (hold.until<=time || !reachable(players.get(id),localById.get(hold.localId))) focus.delete(id);
@@ -1728,6 +1751,7 @@ export function createSharedWorld(worldData, { now = Date.now, maxPlayers = 32, 
           createWalkingEnvironment(worldData,[...nextBuilds.values()].map(objectCollider).filter(Boolean),levelId));
         return recoveredUpperEnvironments.get(levelId);
       };
+      let recoveredBeforeFiveRooms=null;
       const occupiedSeats=new Set(),heldSlots=new Set();
       for(const rider of nextPlayers.values())if(rider.cycling){if(heldSlots.has(rider.cycling))throw new Error('Invalid cycling slot');heldSlots.add(rider.cycling);}
       for (const player of nextPlayers.values()) {
@@ -1744,8 +1768,21 @@ export function createSharedWorld(worldData, { now = Date.now, maxPlayers = 32, 
           const [standEast,standNorth]=campusToSource(stood.position);
           player.position=[standEast,standNorth,interiorLevels.get(site.levelId).level.floorElevation];player.sitting=null;
         }
-        const [east,north,ground]=player.position;
         const playerEnvironment=recoveredEnvironmentFor(player.levelId);
+        // A town saved before the Five Rooms solids (#841) may hold a player standing where a
+        // Ribbon post or a shell frontage now stands: valid then, blocked now. Restore them on
+        // the nearest free ground instead of refusing the town; anything else still fails closed.
+        if(!player.levelId && !player.sitting && !(player.altitude>0.1) && !player.vehicle) {
+          const [px,pn]=player.position;
+          if(!playerEnvironment.isFree(px,-pn)) {
+            recoveredBeforeFiveRooms??=createWalkingEnvironment(worldData,[...nextBuilds.values()].map(objectCollider).filter(Boolean),null,{fiveRooms:false});
+            if(recoveredBeforeFiveRooms.isFree(px,-pn)) {
+              const landed=createWalkingState(playerEnvironment,[px,pn]).position;
+              player.position=[landed[0],-landed[2],playerEnvironment.groundAt(landed[0],landed[2])];
+            }
+          }
+        }
+        const [east,north,ground]=player.position;
         if (!nextLedgers.has(player.id) || (!player.sitting && Math.abs(ground-playerEnvironment.groundAt(east,-north))>0.2)
           || (player.altitude>0.1?!playerEnvironment.canFly(east,ground+player.altitude,-north):!playerEnvironment.isFree(east,-north))
           || player.levelId && (playerEnvironment.roomAt(east,-north)?.planId!==player.levelId
@@ -1814,13 +1851,32 @@ export function createSharedWorld(worldData, { now = Date.now, maxPlayers = 32, 
       // Older v4 writers let residents walk/land inside assemblies. Repair
       // only those occupied starts before committing recovery. Normal walking
       // never teleports. Search nearby free ground in the same room, leaving
-      // players/other residents clear and preserving the original destination.
+      // players/other residents clear and preserving destinations that remain valid.
       const nextColliders=[...nextBuilds.values()].map(objectCollider).filter(Boolean);
       const nextLife=createResidentLife(worldData,createCommunity(worldData,environment.rooms,{carriage:false,sharedPopulation}));
       nextLife?.navigation.setPlacedObjects(nextColliders);
       const repairedResidents=new Set();
       for(const local of nextState.locals){
-        if(!nextColliders.some(collider=>residentBlocked(collider,local)))continue;
+        // An occupied start can remain valid while the saved destination is now a post.
+        // Sanitize that route independently of relocation, preserving every still-valid one.
+        const end=local.life?.route.at(-1);
+        if(!local.indoor && end && !recoveredEnvironment.isFree(end[0],-end[1])) {
+          recoveredBeforeFiveRooms??=createWalkingEnvironment(worldData,nextColliders,null,{fiveRooms:false});
+          if(recoveredBeforeFiveRooms.isFree(end[0],-end[1])) {
+            Object.assign(local.life,{route:[],destination:null,routeVersion:local.life.routeVersion+1,
+              attempt:0,waitUntil:restoredElapsed,speed:0,velocity:0,blocked:false,replanAt:0});
+            repairedResidents.add(local.id);
+          }
+        }
+        // New Five Rooms solids may cover a resident's previously valid public-ground start.
+        // Only migrate ground that was free before those solids; other invalid data is not a
+        // reason to broaden the existing placed-object recovery or change world authority.
+        let coveredByFiveRooms=false;
+        if(!local.indoor && !recoveredEnvironment.isFree(local.position[0],-local.position[1])) {
+          recoveredBeforeFiveRooms??=createWalkingEnvironment(worldData,nextColliders,null,{fiveRooms:false});
+          coveredByFiveRooms=recoveredBeforeFiveRooms.isFree(local.position[0],-local.position[1]);
+        }
+        if(!coveredByFiveRooms && !nextColliders.some(collider=>residentBlocked(collider,local)))continue;
         const original=[...local.position],roomId=recoveredEnvironment.roomAt(original[0],-original[1])?.storeId??null;
         let repaired=false;
         for(let radius=.25;radius<=4&&!repaired;radius+=.25)for(let i=0;i<32;i++){
@@ -1834,7 +1890,9 @@ export function createSharedWorld(worldData, { now = Date.now, maxPlayers = 32, 
             || [...nextPlayers.values()].some(player=>Math.hypot(player.position[0]-x,player.position[1]-north)<.7)
             || nextState.locals.some(other=>other!==local&&Math.abs(other.position[2]-ground)<1.8&&Math.hypot(other.position[0]-x,other.position[1]-north)<.7))continue;
           local.position=candidate.position;
-          if(local.life){local.life.speed=0;local.life.velocity=0;local.life.blocked=false;local.life.replanAt=0;local.life.seat=null;}
+          if(local.life){
+            local.life.speed=0;local.life.velocity=0;local.life.blocked=false;local.life.replanAt=0;local.life.seat=null;
+          }
           repairedResidents.add(local.id);repaired=true;break;
         }
         if(!repaired)throw new Error('Cannot recover enclosed resident');
@@ -1931,7 +1989,7 @@ export function createSharedWorld(worldData, { now = Date.now, maxPlayers = 32, 
   }
   const resolvePlace = placeId => placesOf(worldData).find(place=>place.id===placeId)??null;
   const listPlaces = () => placesOf(worldData);
-  return {worldId,protocolVersion,approvedSpaceRoutesBlocked:()=>approvedSpaceRoutesBlocked(),join,rename,leave,forgetAccount,separate,command,step,snapshot,checkpoint,restore,reset,
+  return {worldId,protocolVersion,approvedSpaceRoutesBlocked:()=>approvedSpaceRoutesBlocked(),join,rename,leave,away,forgetAccount,separate,command,step,snapshot,checkpoint,restore,reset,
     // World rules (#596): the public rule and the one violence decision for #597's attacks.
     worldPolicy:publicWorldPolicy,violenceFor,
     // Frames carry the clock that anchors screenings (screenings.js), stamped by the transport.
