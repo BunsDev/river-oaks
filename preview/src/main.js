@@ -9,6 +9,7 @@ import { TYPESAFE_REVISION } from '../../shared/typesafe-place-layout.js';
 import { createLanternWalkClient } from './lantern-walk.js';
 import { rivalFigures, policeFigures } from './crime-ui.js';
 import { residentFigureBudget, residentFigures } from './resident-figures.js';
+import { exclusiveResources } from './figure-resources.js';
 import { combatStateFor } from './combat-motion.js';
 // The resident ids drawn last snapshot (#640): resident-figures.js keeps the set stable at the cut.
 let drawnResidents = new Set();
@@ -47,6 +48,7 @@ import { releaseSceneGraphics } from './graphics-resources.js';
 import { createGraphicsCycleLog } from './debug-report.js';
 import './graphics-recovery.css';
 import { createRenderAudit } from './render-audit.js';
+import { surfaceProvenance } from './surface-provenance.js';
 import { createDrawCensus } from './draw-census.js';
 import { localToScene, terrainHeight } from './geometry.js';
 import { setupThemeControls } from './theme.js';
@@ -688,7 +690,10 @@ function startMultiplayer() {
       // combat state (a pose, or just facing an opponent) drops the legacy gesture so the two never
       // stack and a rival's fading flinch never pops into the old stagger pose.
       const fighting=figure=>{const combat=combatStateFor(figure.id,town);return combat?{...figure,combat,gesture:null}:figure;};
-      remotePlayers.sync([...players.filter(p=>!p.office).map(fighting),...(players.length?[...rivalFigures(town.crime).map(fighting),...policeFigures(town.police).map(fighting),...residents(town.locals,self?.position)]:[])], selfId);
+      // No players: the town socket was lost or closed. Its figures are hidden and held, so a
+      // rejoin within the hold keeps them instead of loading and compiling them again.
+      if (players.length) remotePlayers.sync([...players.filter(p=>!p.office).map(fighting),...rivalFigures(town.crime).map(fighting),...policeFigures(town.police).map(fighting),...residents(town.locals,self?.position)], selfId);
+      else remotePlayers.hold();
       officeUI?.sync(players,selfId);
       placesUI?.setPlayers(players, selfId);
       if (!players.length) buildLayer?.sync([]);
@@ -856,7 +861,7 @@ function populateWorld(data) {
   scene.add(worldGroup);
   storefrontReflections = createStorefrontReflections({
     renderer, scene, materials: buildingMesh.userData.reflectionMaterials,
-    excluded: [...buildingMesh.userData.reflectionExclusions, storePeople,
+    getExclusions: () => [...buildingMesh.userData.reflectionExclusions, storePeople,
       ...scene.children.filter(child => child !== worldGroup && !child.isLight)],
   });
   updateAtmosphere();
@@ -1379,12 +1384,22 @@ window.__riverDebug = () => debugTools;
 if (import.meta.env.DEV) window.__riverTravelView = () => ({ camera: camera.position.toArray(), direction: camera.getWorldDirection(new THREE.Vector3()).toArray() });
 // The renderer registers a geometry or texture the first time an object is drawn, so GPU counts
 // read in a journey step up when a resident object (a wandering figure, a prop behind the player)
-// first enters view. Drawing every visible object once makes the counts comparable between samples.
+// first enters view. Drawing every visible object once, figures behind the camera included, makes
+// the counts comparable between samples. What the figures alone hold is read in the frame that drew
+// them (figure-resources.js).
+let residentFigureResources = { figures: 0, geometries: 0, textures: 0 };
 if (import.meta.env.DEV) window.__riverRegisterResident = () => new Promise(resolve => {
   const culled = [];
   scene.traverse(item => { if (item.frustumCulled) { culled.push(item); item.frustumCulled = false; } });
-  requestAnimationFrame(() => requestAnimationFrame(() => { for (const item of culled) item.frustumCulled = true; resolve(culled.length); }));
+  remotePlayers?.setFigureCulling(false);
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    residentFigureResources = exclusiveResources(scene, remotePlayers?.residentFigureHolders() ?? []);
+    remotePlayers?.setFigureCulling(true);
+    for (const item of culled) item.frustumCulled = true;
+    resolve(culled.length);
+  }));
 });
+if (import.meta.env.DEV) window.__riverResidentFigureResources = () => residentFigureResources;
 if (import.meta.env.DEV) window.__riverSpatialStream = () => {
   let objects = 0; worldGroup?.traverse(() => objects++);
   const inventory = object => {
@@ -1545,7 +1560,7 @@ if (renderAudit) {
       pick(x, y, hits = 4) {
         const rect = renderer.domElement.getBoundingClientRect(), ray = new THREE.Raycaster();
         ray.setFromCamera(new THREE.Vector2((x - rect.left) / rect.width * 2 - 1, -((y - rect.top) / rect.height) * 2 + 1), camera);
-        return ray.intersectObjects(auditMeshes(), false).slice(0, hits).map(auditHit);
+        return ray.intersectObjects(auditMeshes(), false).slice(0, hits).map(hit => ({ ...auditHit(hit), provenance: surfaceProvenance(hit) }));
       },
       // What a vertical ray meets at each point of a small grid around [east, north], top down,
       // to read a spot of ground (a hole, a fight, a seam).
@@ -1553,7 +1568,7 @@ if (renderAudit) {
         const ray = new THREE.Raycaster(), down = new THREE.Vector3(0, -1, 0), meshes = auditMeshes(), probes = [];
         for (let de = -radius; de <= radius + 1e-6; de += step) for (let dn = -radius; dn <= radius + 1e-6; dn += step) {
           ray.set(new THREE.Vector3(east + de, 400, -(north + dn)), down);
-          probes.push({ at: [+(east + de).toFixed(2), +(north + dn).toFixed(2)], hits: ray.intersectObjects(meshes, false).slice(0, hits).map(auditHit) });
+          probes.push({ at: [+(east + de).toFixed(2), +(north + dn).toFixed(2)], hits: ray.intersectObjects(meshes, false).slice(0, hits).map(hit => ({ ...auditHit(hit), provenance: surfaceProvenance(hit) })) });
         }
         return probes;
       },
@@ -1761,7 +1776,7 @@ if (import.meta.env.DEV && new URLSearchParams(location.search).get('motion-debu
     return {id,speaking:Boolean(id&&community?.speakingId===id),nod:station?.conversation.pose,face:station?.face.pose,mouth:rig?.speechPose,eyes:rig?.eyes.pose,head:head?.quaternion.toArray()};
   };
   window.__riverCreatorObjects=()=>({resources:buildLayer?.stats(),rendered:(buildLayer?.object.children??[]).filter(entry=>entry.userData.build).map(entry=>({id:entry.userData.build.id,parts:entry.children.filter(child=>child.isMesh).map(child=>({color:child.material.color.getHexString(),transmission:child.material.transmission??0,position:child.position.toArray(),size:child.scale.toArray()}))}))});
-  window.__riverCarriage = () => ({camera:{view:walking?.cameraView,position:camera.position.toArray(),verticalFovDegrees:camera.fov,aspect:camera.aspect,near:camera.near,far:camera.far},vehicle:playerAvatar?.carriage.kind,chauffeur:playerAvatar?.carriage.chauffeur,companion:playerAvatar?.carriage.prince.companion,princePosition:playerAvatar?.carriage.prince.object.position.toArray(),princeVisible:playerAvatar?.carriage.prince.object.visible,wingsVisible:playerAvatar?.carriage.prince.object.getObjectByName('Jev’s angel wings')?.visible,placement:playerAvatar?.carriage.placement,unicorns:playerAvatar?.carriage.unicorns,spinners:playerAvatar?.carriage.spinners?.map(spinner=>({rotation:spinner.rotation.z})),visible:playerAvatar?.carriage.object.visible,riding:playerAvatar?.carriage.riding,tyreClearances:playerAvatar?.carriage.tyreClearances,mechanisms:playerAvatar?.carriage.mechanisms,maneuver:playerAvatar?.carriage.maneuver??null,maneuverTrace:playerAvatar?.carriage.maneuverTrace,craftQuaternion:playerAvatar?.carriage.object?.quaternion.toArray(),pose:walking.getPose(),rider:playerAvatar?.object.position.toArray(),riderYaw:playerAvatar?.object.rotation.y});
+  window.__riverCarriage = () => ({camera:{view:walking?.cameraView,position:camera.position.toArray(),verticalFovDegrees:camera.fov,aspect:camera.aspect,near:camera.near,far:camera.far},vehicle:playerAvatar?.carriage.kind,chauffeur:playerAvatar?.carriage.chauffeur,companion:playerAvatar?.carriage.prince.companion,princePosition:playerAvatar?.carriage.prince.object.position.toArray(),princeVisible:playerAvatar?.carriage.prince.object.visible,wingsVisible:playerAvatar?.carriage.prince.object.getObjectByName('Jev’s angel wings')?.visible,placement:playerAvatar?.carriage.placement,spinners:playerAvatar?.carriage.spinners?.map(spinner=>({rotation:spinner.rotation.z})),visible:playerAvatar?.carriage.object.visible,riding:playerAvatar?.carriage.riding,tyreClearances:playerAvatar?.carriage.tyreClearances,mechanisms:playerAvatar?.carriage.mechanisms,maneuver:playerAvatar?.carriage.maneuver??null,maneuverTrace:playerAvatar?.carriage.maneuverTrace,craftQuaternion:playerAvatar?.carriage.object?.quaternion.toArray(),pose:walking.getPose(),rider:playerAvatar?.object.position.toArray(),riderYaw:playerAvatar?.object.rotation.y});
   window.__riverPeople = (bone = 'head') => [...[playerAvatar?.carriage.driver].filter(p=>p?.userData.avatar).map(person => ({id:person.userData.localId,holder:person})), ...(storePeople?.userData.figures ?? [])]
     .filter(person => person.id&&(community.state?.locals ?? []).some(local=>local.id===person.id)).map(person => {
       person.holder.updateWorldMatrix(true,true);
