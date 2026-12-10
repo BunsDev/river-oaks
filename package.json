@@ -110,7 +110,7 @@
     "livekit-client": "2.23.0",
     "livekit-server-sdk": "2.19.2",
     "three": "0.186.1",
-    "ws": "^8.22.0"
+    "ws": "^8.23.0"
   },
   "devDependencies": {
     "@dgreenheck/ez-tree": "1.1.0",
